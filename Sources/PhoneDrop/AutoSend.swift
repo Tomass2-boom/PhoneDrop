@@ -2,7 +2,7 @@ import Foundation
 import Network
 import CryptoKit
 
-/// Receives files from PhoneDrop on the phone over the local network (see android/…/SendService.java
+/// Receives files from PhoneDrop on the phone over the local network (see android/…/Sender.java
 /// for the wire format). Only something holding the shared key can deliver a file.
 final class AutoSend: @unchecked Sendable {
     static let shared = AutoSend()
@@ -16,6 +16,8 @@ final class AutoSend: @unchecked Sendable {
     private let queue = DispatchQueue(label: "phonedrop.receive")
     private var listener: NWListener?
     private var wanted = false
+    /// A file came in that is already here. Set once, before listening starts.
+    var onRepeat: @Sendable () -> Void = {}
 
     /// The key android/build.sh made; nil until the phone app has been built once.
     private static var key: SymmetricKey? {
@@ -136,6 +138,7 @@ private final class Incoming: @unchecked Sendable {
             FileManager.default.contentsEqual(atPath: $0.appendingPathComponent(name).path, andPath: partial.path)
         }) {
             try? FileManager.default.removeItem(at: partial)
+            AutoSend.shared.onRepeat()
             return confirm()
         }
         var target = AutoSend.folder.appendingPathComponent(name)

@@ -13,6 +13,12 @@ Mac → Android video transfer over USB using adb (not MTP), and phone → Mac p
   with Settings → App launch → PhoneDrop → manage manually, all three switches on. A phone restart turns it off.
   Phone log: `adb shell cat /sdcard/Android/data/local.phonedrop.send/files/log.txt`
 
+- Share text, links and files: pick "Send to Mac" in any app's Share menu, or open the PhoneDrop app on the phone and tap
+  "Paste and send" or "Choose files". Works with the quick-settings button off. It lands in the same Mac window: Copy button on
+  text and links, double-click opens (a link opens in the browser), Shift-click selects a range to drag out or copy. Needs the same Wi-Fi and "Receive from phone app" on
+  in the menu bar. If the Mac isn't found it stays on the phone and is tried again from the notification, the next share, or when
+  the app is opened. Sharing a TikTok or YouTube video sends its link; share a saved video to send the file.
+
 ## Install from scratch
 
 Tested on an Apple Silicon Mac (macOS 14+) and an Honor Magic 8 Pro. The phone app needs Android 14+; other phones are untested.

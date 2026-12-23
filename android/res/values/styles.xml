@@ -1,0 +1,14 @@
+<resources>
+    <color name="back">#FF060608</color>
+    <style name="Main" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/back</item>
+        <item name="android:colorAccent">#FF4C8DFF</item>
+    </style>
+    <!-- A small card over the app you're sharing from. -->
+    <style name="Card" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.4</item>
+    </style>
+</resources>

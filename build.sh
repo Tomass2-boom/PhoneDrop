@@ -30,7 +30,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>PhoneDrop receives the photos your phone sends.</string>
+<key>NSLocalNetworkUsageDescription</key><string>PhoneDrop receives what your phone sends.</string>
 <key>NSBonjourServices</key><array><string>_phonedrop._tcp</string></array>
 <key>CFBundleURLTypes</key><array><dict>
 <key>CFBundleURLName</key><string>local.phonedrop.send</string>

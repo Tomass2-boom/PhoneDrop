@@ -3,14 +3,43 @@ import AppKit
 import ServiceManagement
 import UniformTypeIdentifiers
 
-// Photos that arrive by AirDrop (from Downloads) or by auto-send (from the phone app) are moved into PhoneDrop's Inbox,
-// shown in their own window, and deleted after a few days unless saved.
+// Photos that arrive by AirDrop (from Downloads), and photos, files, text and links from the phone app, are moved into
+// PhoneDrop's Inbox, shown in their own window, and deleted after a few days unless saved.
 
 struct InboxItem: Identifiable, Hashable {
     let url: URL
     let arrived: Date
+    /// What a short text file says. The phone sends shared text and links as .txt files.
+    let text: String?
+    /// The first web address in the text: apps often share a link with a sentence around it.
+    let link: URL?
     var id: URL { url }
-    var isVideo: Bool { UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) ?? false }
+    private var type: UTType? { UTType(filenameExtension: url.pathExtension) }
+    var isVideo: Bool { type?.conforms(to: .movie) ?? false }
+    var isPicture: Bool { isVideo || type?.conforms(to: .image) ?? false }
+
+    init(url: URL, arrived: Date) {
+        self.url = url
+        self.arrived = arrived
+        var text: String?
+        if url.pathExtension.lowercased() == "txt",
+           let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 200_000 {
+            text = try? String(contentsOf: url, encoding: .utf8)
+        }
+        self.text = text
+        link = text.flatMap { t in
+            let head = String(t.prefix(5000))
+            return (try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue))?
+                .matches(in: head, range: NSRange(head.startIndex..., in: head))
+                .compactMap(\.url).first { ["http", "https"].contains($0.scheme?.lowercased()) }
+        }
+    }
+
+    /// The text is nothing but this link.
+    var isOnlyLink: Bool {
+        guard link != nil, let t = text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !t.contains(where: \.isWhitespace)
+    }
 }
 
 @MainActor
@@ -60,6 +89,10 @@ final class Inbox: ObservableObject {
         cleanUp()
         reload()
         try? FileManager.default.createDirectory(at: AutoSend.folder, withIntermediateDirectories: true)
+        // Shared again while it is still here: nothing new to add, but show it.
+        AutoSend.shared.onRepeat = { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.onArrival() } }
+        }
         watch(open(AutoSend.folder.path, O_EVTONLY))
         // Opening Downloads waits for as long as macOS's permission question is on screen, so never on the main thread.
         let downloads = watchDir.path
@@ -109,12 +142,18 @@ final class Inbox: ObservableObject {
     /// `AutoSend` only renames a file into place once it is complete (partial files are hidden).
     private func scanSync() -> Int {
         let fm = FileManager.default
-        let found = (try? fm.contentsOfDirectory(at: AutoSend.folder, includingPropertiesForKeys: [.contentTypeKey],
+        let found = (try? fm.contentsOfDirectory(at: AutoSend.folder, includingPropertiesForKeys: [.isRegularFileKey],
                                                  options: [.skipsHiddenFiles])) ?? []
         return found.filter { url in
-            guard let type = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType,
-                  type.conforms(to: .image) || type.conforms(to: .movie) else { return false }
-            return (try? fm.moveItem(at: url, to: Self.freeName(url.lastPathComponent, in: dir))) != nil
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return false }
+            let dest = Self.freeName(url.lastPathComponent, in: dir)
+            guard (try? fm.moveItem(at: url, to: dest)) != nil else { return false }
+            // Mark it as coming from outside, so macOS checks an app or script before opening it.
+            let item = InboxItem(url: dest, arrived: Date())
+            if !item.isPicture, item.text == nil {
+                Self.setQuarantine("0081;\(String(Int(Date().timeIntervalSince1970), radix: 16));PhoneDrop;", dest)
+            }
+            return true
         }.count
     }
 
@@ -148,8 +187,9 @@ final class Inbox: ObservableObject {
     func reload() {
         let urls = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.addedToDirectoryDateKey],
                                                                  options: [.skipsHiddenFiles])) ?? []
+        let known = Dictionary(uniqueKeysWithValues: items.map { ($0.url, $0) })
         let new = urls.map { u in
-            InboxItem(url: u, arrived: (try? u.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate ?? Date())
+            known[u] ?? InboxItem(url: u, arrived: (try? u.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate ?? Date())
         }.sorted { ($0.arrived, $0.url.lastPathComponent) > ($1.arrived, $1.url.lastPathComponent) }
         if new != items { items = new }
         selection.formIntersection(Set(new.map(\.url)))
@@ -200,6 +240,17 @@ final class Inbox: ObservableObject {
         if p.runModal() == .OK, let u = p.url { save(to: u) }
     }
 
+    /// Text and links are copied as text, anything else as files.
+    func copy(_ urls: Set<URL>) {
+        let chosen = items.filter { urls.contains($0.url) }
+        guard !chosen.isEmpty else { return }
+        let texts = chosen.compactMap(\.text)
+        let board = NSPasteboard.general
+        board.clearContents()
+        if texts.count == chosen.count { board.setString(texts.joined(separator: "\n"), forType: .string) }
+        else { board.writeObjects(chosen.map { $0.url as NSURL }) }
+    }
+
     func trashSelected() {
         for url in selection { try? FileManager.default.trashItem(at: url, resultingItemURL: nil) }
         reload()
@@ -238,7 +289,7 @@ struct InboxView: View {
     var body: some View {
         VStack(spacing: 0) {
             if inbox.items.isEmpty {
-                Text("No photos").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text("Nothing here yet").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 PhotoGrid(inbox: inbox, items: inbox.items, selection: inbox.selection)
             }
@@ -310,12 +361,21 @@ struct PhotoGrid: NSViewRepresentable {
 
         func collectionView(_ v: NSCollectionView, itemForRepresentedObjectAt path: IndexPath) -> NSCollectionViewItem {
             let cell = v.makeItem(withIdentifier: PhotoCell.id, for: path)
-            (cell as? PhotoCell)?.show(items[path.item])
+            (cell as? PhotoCell)?.show(items[path.item]) { [inbox] in inbox.copy([$0]) }
             return cell
         }
 
         func collectionView(_ v: NSCollectionView, pasteboardWriterForItemAt path: IndexPath) -> (any NSPasteboardWriting)? {
-            items[path.item].url as NSURL
+            let item = items[path.item]
+            let dragged = v.selectionIndexPaths.contains(path) ? v.selectionIndexPaths.sorted() : [path]
+            let texts = dragged.compactMap { items[$0.item].text }
+            // Together with photos or files, everything goes as files.
+            guard texts.count == dragged.count else { return item.url as NSURL }
+            // Many apps read only the first thing dropped on them, so that one carries all the text, a line each.
+            if path == dragged.first { return texts.joined(separator: "\n") as NSString }
+            let rest = NSPasteboardItem()
+            rest.setString("", forType: NSPasteboard.PasteboardType("local.phonedrop.also"))
+            return rest
         }
 
         func collectionView(_ v: NSCollectionView, didSelectItemsAt paths: Set<IndexPath>) { publish(v) }
@@ -331,54 +391,146 @@ final class GridView: NSCollectionView {
     var onDelete: () -> Void = {}
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }   // drag without clicking the window first
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-              event.charactersIgnoringModifiers == "a", window?.isKeyWindow == true else {
+        let coordinator = dataSource as? PhotoGrid.Coordinator
+        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, window?.isKeyWindow == true else {
             return super.performKeyEquivalent(with: event)
         }
-        selectAll(nil)
-        (dataSource as? PhotoGrid.Coordinator)?.publish(self)
-        return true
+        switch event.charactersIgnoringModifiers {
+        case "a":
+            selectAll(nil)
+            coordinator?.publish(self)
+            return true
+        case "c":
+            guard let inbox = coordinator?.inbox, !inbox.selection.isEmpty else { return false }
+            inbox.copy(inbox.selection)
+            return true
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 51 || event.keyCode == 117 { onDelete() } else { super.keyDown(with: event) }
     }
+    /// Where a Shift-click selects from. A file, not a position: new arrivals move everything along.
+    private var anchor: URL?
+
     override func mouseDown(with event: NSEvent) {
+        let coordinator = dataSource as? PhotoGrid.Coordinator
+        let items = coordinator?.items ?? []
+        let clicked = indexPathForItem(at: convert(event.locationInWindow, from: nil))?.item
+        if event.modifierFlags.contains(.shift), let clicked {
+            window?.makeFirstResponder(self)
+            let from = items.firstIndex { $0.url == anchor } ?? selectionIndexPaths.map(\.item).min() ?? clicked
+            anchor = items[from].url
+            var paths = Set((min(from, clicked)...max(from, clicked)).map { IndexPath(item: $0, section: 0) })
+            if event.modifierFlags.contains(.command) { paths.formUnion(selectionIndexPaths) }
+            selectionIndexPaths = paths
+            coordinator?.publish(self)
+            return
+        }
+        anchor = clicked.map { items[$0].url }
         super.mouseDown(with: event)
         if event.clickCount == 2, let path = indexPathForItem(at: convert(event.locationInWindow, from: nil)),
-           let url = (dataSource as? PhotoGrid.Coordinator)?.items[path.item].url {
-            NSWorkspace.shared.open(url)
+           let item = (dataSource as? PhotoGrid.Coordinator)?.items[path.item] {
+            NSWorkspace.shared.open(item.link ?? item.url)
         }
     }
 }
 
+/// A photo or video fills the cell. Text and links are a card with a Copy button, other files an icon with their name.
 final class PhotoCell: NSCollectionViewItem {
     static let id = NSUserInterfaceItemIdentifier("photo")
     private let picture = NSImageView()
+    private let label = PassiveLabel(wrappingLabelWithString: "")
+    private let copyButton = CopyButton(title: "Copy", target: nil, action: nil)
     private var url: URL?
+    private var copy: (URL) -> Void = { _ in }
 
     override func loadView() {
-        view = NSView()
+        view = CardView()
         view.wantsLayer = true
         view.layer?.cornerRadius = 8
         view.layer?.borderColor = NSColor.controlAccentColor.cgColor
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.unregisterDraggedTypes()
-        picture.frame = NSRect(x: 0, y: 0, width: 168, height: 168).insetBy(dx: 6, dy: 6)
         view.addSubview(picture)
+        label.isSelectable = false
+        label.lineBreakMode = .byWordWrapping   // with truncatesLastVisibleLine: "…" only at the very end
+        label.cell?.truncatesLastVisibleLine = true
+        view.addSubview(label)
+        copyButton.bezelStyle = .rounded
+        copyButton.target = self
+        copyButton.action = #selector(copyText)
+        copyButton.frame = NSRect(x: 8, y: 8, width: 152, height: 26)
+        view.addSubview(copyButton)
         imageView = picture   // used as the drag preview
     }
 
     override var isSelected: Bool { didSet { view.layer?.borderWidth = isSelected ? 3 : 0 } }
 
-    func show(_ item: InboxItem) {
+    func show(_ item: InboxItem, copy: @escaping (URL) -> Void) {
         url = item.url
-        view.toolTip = item.url.lastPathComponent
+        self.copy = copy
+        copyButton.title = "Copy"
+        copyButton.isHidden = item.text == nil
+        label.isHidden = item.isPicture
+        picture.isHidden = item.text != nil
+        (view as? CardView)?.filled = !item.isPicture
+        view.toolTip = item.text.map { String($0.prefix(1000)) } ?? item.url.lastPathComponent
+        if let text = item.text {
+            label.stringValue = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
+            label.textColor = item.isOnlyLink ? .linkColor : .labelColor
+            label.alignment = .natural
+            label.font = .systemFont(ofSize: 13)
+            label.maximumNumberOfLines = 7
+            label.frame = NSRect(x: 12, y: 42, width: 144, height: 114)
+            return
+        }
+        guard item.isPicture else {
+            picture.image = NSWorkspace.shared.icon(forFile: item.url.path)
+            picture.frame = NSRect(x: 44, y: 66, width: 80, height: 80)
+            label.stringValue = item.url.lastPathComponent
+            label.textColor = .labelColor
+            label.alignment = .center
+            label.font = .systemFont(ofSize: 12)
+            label.maximumNumberOfLines = 3
+            label.frame = NSRect(x: 8, y: 8, width: 152, height: 50)
+            return
+        }
+        picture.frame = NSRect(x: 0, y: 0, width: 168, height: 168).insetBy(dx: 6, dy: 6)
         picture.image = NSImage(systemSymbolName: item.isVideo ? "film" : "photo", accessibilityDescription: nil)
         Task { [weak self] in
             let t = await ThumbCache.shared.get(item.url, isVideo: item.isVideo, pixels: 400)
             if self?.url == item.url, let img = t.image { self?.picture.image = img }
         }
     }
+
+    @objc private func copyText() {
+        guard let url else { return }
+        copy(url)
+        copyButton.title = "Copied"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            MainActor.assumeIsolated { if self?.url == url { self?.copyButton.title = "Copy" } }
+        }
+    }
+}
+
+/// Follows light and dark mode, which a fixed layer colour wouldn't.
+private final class CardView: NSView {
+    var filled = false { didSet { needsDisplay = true } }
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = filled ? NSColor.quaternaryLabelColor.cgColor : nil
+    }
+}
+
+/// Clicks and drags on the text belong to the card under it.
+private final class PassiveLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class CopyButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }   // one click, even from another app
 }
 
 // MARK: - Menu bar icon and the window
@@ -418,7 +570,7 @@ final class InboxController: NSObject, NSMenuDelegate, NSWindowDelegate {
         if window == nil {
             let w = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 440),
                             styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
-            w.title = "Phone photos"
+            w.title = "From your phone"
             w.level = .floating               // stays on top while you drag into another app
             w.hidesOnDeactivate = false
             w.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]   // also over a full-screen app
@@ -445,10 +597,10 @@ final class InboxController: NSObject, NSMenuDelegate, NSWindowDelegate {
             m.addItem(i)
             return i
         }
-        _ = add("Show photos", #selector(showPhotos), to: menu)
+        _ = add("Show received", #selector(showPhotos), to: menu)
         _ = add("Open PhoneDrop", #selector(showMain), to: menu)
         menu.addItem(.separator())
-        _ = add("Auto-send from phone", #selector(toggleAutoSend), on: autoSend, to: menu)
+        _ = add("Receive from phone app", #selector(toggleAutoSend), on: autoSend, to: menu)
         _ = add("Catch AirDrop photos", #selector(toggleCatch), on: inbox.enabled, to: menu)
         let days = NSMenu()
         for d in [1, 3, 7, 30] {

@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -134,7 +135,9 @@ final class Sender {
         return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? n : null;
     }
 
-    private boolean findMac() throws InterruptedException {
+    boolean onWifi() { return wifi() != null; }
+
+    boolean findMac() throws InterruptedException {
         if (wifi() == null) return false;
         NsdManager nsd = c.getSystemService(NsdManager.class);
         CountDownLatch done = new CountDownLatch(1);
@@ -191,8 +194,18 @@ final class Sender {
     private boolean deliver(Item it) {
         Uri uri = ContentUris.withAppendedId(it.video ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 : MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it.id);
-        boolean connected = false;
-        try (InputStream in = c.getContentResolver().openInputStream(uri); Socket s = connect()) {
+        boolean ok = deliver(() -> c.getContentResolver().openInputStream(uri), it.size, it.name, sent -> {});
+        if (!ok && !connected) State.setMacMissing(c, true);
+        return ok;
+    }
+
+    interface Source { InputStream open() throws Exception; }
+
+    private boolean connected;   // whether the last delivery reached the Mac at all
+
+    boolean deliver(Source source, long size, String name, LongConsumer progress) {
+        connected = false;
+        try (InputStream in = source.open(); Socket s = connect()) {
             connected = true;
             s.setSoTimeout(30_000);
             byte[] salt = new byte[8];
@@ -203,7 +216,7 @@ final class Sender {
             SecretKeySpec k = new SecretKeySpec(key(), "AES");
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             int n = 0;
-            byte[] head = (it.size + "\n" + it.name).getBytes("UTF-8");
+            byte[] head = (size + "\n" + name).getBytes("UTF-8");
             chunk(out, cipher, k, salt, n++, head, head.length);
             byte[] buf = new byte[1 << 20];
             long total = 0;
@@ -212,18 +225,18 @@ final class Sender {
                 if (stopped) return false;
                 chunk(out, cipher, k, salt, n++, buf, len);
                 total += len;
+                progress.accept(total);
             }
-            if (total != it.size) { Log.add(c, it.name + " still changing"); return false; }
+            if (total != size) { Log.add(c, name + " still changing"); return false; }
             out.flush();
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key(), "HmacSHA256"));
             byte[] expected = mac.doFinal(salt);
             boolean ok = MessageDigest.isEqual(expected, s.getInputStream().readNBytes(expected.length));
-            Log.add(c, (ok ? "sent " : "not confirmed: ") + it.name);
+            Log.add(c, (ok ? "sent " : "not confirmed: ") + name);
             return ok;
         } catch (Exception e) {
-            Log.add(c, "send failed: " + it.name + ": " + e);
-            if (!connected) State.setMacMissing(c, true);
+            Log.add(c, "send failed: " + name + ": " + e);
             return false;
         }
     }
